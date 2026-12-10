@@ -5,10 +5,15 @@ __pycache__/
 *.sqlite*
 *.dpapi
 *.aesgcm
+*.age
+*.agekey
 *.tar.gz
 *.zip
 *.key
 *.pem
+id_ed25519
+id_ecdsa
+id_rsa
 *.private.json
 .env
 .env.*
