@@ -28,8 +28,8 @@ done
 country=${country^^}
 read -r -p "Название узла [$country]: " label
 label=${label:-$country}
-read -r -p 'Европейский DERP, код региона или полное имя [fra]: ' relay
-relay=${relay:-fra}
+read -r -p 'Европейский DERP [автоподбор, Enter]: ' relay
+relay=${relay:-auto}
 read -r -p 'Публичный IPv4 или DNS-имя для резервного SSH [пропустить]: ' host
 printf '\nСтрана %s, узел «%s», DERP %s.\n' "$country" "$label" "$relay"
 printf 'Будут установлены Xray, Tailcat и службы BH22.\n'

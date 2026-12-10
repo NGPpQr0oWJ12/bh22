@@ -259,8 +259,8 @@ NGINX
     if [[ $tls == yes ]]; then
         cat >> "$staged" <<NGINX
 server {
-    listen 443 ssl;
-    listen [::]:443 ssl;
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
     server_name $domain;
     ssl_certificate $pem/fullchain.pem;
     ssl_certificate_key $pem/privkey.pem;
@@ -307,7 +307,7 @@ NGINX
 setup_public_https() {
     local pem=/etc/letsencrypt/live/$domain
     install -d -m 0755 "$webroot" "$webroot/.well-known" "$webroot/.well-known/acme-challenge"
-    if [[ ! -s $pem/fullchain.pem || ! -s $pem/privkey.pem ]]; then
+    if [[ ! -s $pem/fullchain.pem || ! -s $pem/privkey.pem ]] || ! openssl x509 -in "$pem/fullchain.pem" -noout -checkend 0 >/dev/null 2>&1; then
         say 'Получаем сертификат HTTPS через Let’s Encrypt.'
         configure_nginx no
         certbot certonly --webroot --webroot-path "$webroot" --cert-name "$domain" \
@@ -323,9 +323,10 @@ esac
 HOOK
     systemctl enable --now certbot.timer
     local status
-    status=$(curl --silent --show-error --noproxy '*' --max-time 10 --output /dev/null --write-out '%{http_code}' \
+    status=$(curl --http2 --silent --show-error --noproxy '*' --max-time 10 --output /dev/null --write-out '%{http_code} %{http_version}' \
         --resolve "$domain:443:127.0.0.1" "https://$domain/")
-    [[ $status == 404 ]] || die 'Проверка HTTPS на домене BH22 не прошла.'
+    [[ $status == "404 2" ]] || die 'Проверка публичного HTTPS с HTTP/2 не прошла.'
+    say 'HTTPS: сертификат Let’s Encrypt установлен, HTTP/2 и автопродление включены.'
 }
 
 main() {
@@ -363,7 +364,7 @@ main() {
     say 'Устанавливаем системные зависимости BH22.'
     apt-get update
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        ca-certificates curl git iproute2 openssh-client python3 python3-bcrypt python3-pil python3-qrcode unzip
+        ca-certificates curl git iproute2 openssh-client openssl python3 python3-bcrypt python3-pil python3-qrcode unzip
     read_settings
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nginx certbot
 

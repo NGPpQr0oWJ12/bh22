@@ -556,7 +556,27 @@ def resume():
             publish(node, items)
 
 
+def show_https_status():
+    domain = config()["domain"]
+    tls = ssl.create_default_context()
+    tls.set_alpn_protocols(["h2"])
+    try:
+        with socket.create_connection(("127.0.0.1", 443), timeout=4) as connection:
+            with tls.wrap_socket(connection, server_hostname=domain) as https:
+                certificate = https.getpeercert()
+                expiry = ssl.cert_time_to_seconds(certificate["notAfter"])
+                display = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(expiry))
+                protocol = "HTTP/2" if https.selected_alpn_protocol() == "h2" else "HTTP/2 недоступен"
+        print(f"HTTPS: сертификат действует до {display} · {protocol}")
+    except (OSError, KeyError, ValueError):
+        print("HTTPS: не удалось подтвердить сертификат на локальном порту 443.")
+    timer_enabled = systemctl("is-enabled", "--quiet", "certbot.timer", required=False).returncode == 0
+    renewal = "включено" if timer_enabled and active("certbot.timer") else "требует внимания"
+    print(f"Автопродление Let’s Encrypt: {renewal} (certbot.timer)")
+
+
 def status():
+    show_https_status()
     records = nodes()
     if not records:
         print("Ноды ещё не подключены. На зарубежном сервере запустите install-node.sh, затем выберите «Добавить ноду».")
@@ -598,7 +618,7 @@ def menu():
     while True:
         title = "\033[1;36mBH22 · Управление сетью\033[0m" if sys.stdout.isatty() else "BH22 · Управление сетью"
         print(f"\n{title}\n"
-              "  1  Состояние выходов\n  2  Добавить ноду\n  3  Продолжить подключение\n"
+              "  1  Состояние выходов и HTTPS\n  2  Добавить ноду\n  3  Продолжить подключение\n"
               "  4  Сменить токен Telegram-бота\n  5  Сделать резервную копию\n  0  Выход")
         choice = input("> ").strip()
         operations = {"1": status, "2": add_node, "3": resume, "4": bot_token, "5": backup}

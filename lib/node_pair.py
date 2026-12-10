@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+import concurrent.futures
 import fcntl
 import hashlib
 import hmac
@@ -15,6 +16,7 @@ import secrets
 import shutil
 import signal
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -121,20 +123,15 @@ def tailcat_env(home):
 
 
 def allowed_relay(host):
-    return len(host) <= 253 and DNS_NAME.fullmatch(host) and (
+    return isinstance(host, str) and len(host) <= 253 and DNS_NAME.fullmatch(host) and (
         host == FRA_HOST or host.endswith((".tailscale.com", ".tailcat.dev"))
     )
 
 
-def resolve_relay(requested):
-    name = requested.strip().lower().rstrip(".")
-    if name in {"fra", FRA_HOST}:
-        return FRA_HOST
-    if name not in EUROPE and not allowed_relay(name):
-        raise PairError("choose a European region or official relay hostname")
+def relay_candidates():
     for url in MAPS:
         try:
-            with urlopen(url, timeout=8) as response:
+            with urlopen(url, timeout=6) as response:
                 raw = response.read(1_048_577)
                 if response.geturl() != url or len(raw) > 1_048_576:
                     continue
@@ -146,10 +143,58 @@ def resolve_relay(requested):
                 continue
             for node in region.get("Nodes", []):
                 host = (node or {}).get("HostName", "")
-                if allowed_relay(host) and not node.get("STUNOnly") and node.get("DERPPort", 443) in (0, 443):
-                    if name in (region["RegionCode"], host):
-                        return host
-    raise PairError("relay not found in the official European TCP/443 catalog")
+                if allowed_relay(host) and not node.get("STUNOnly") and (node.get("DERPPort") or 443) == 443:
+                    yield region["RegionCode"], host
+
+
+def relay_available(host):
+    try:
+        context = ssl.create_default_context()
+        with socket.create_connection((host, 443), timeout=3) as connection:
+            with context.wrap_socket(connection, server_hostname=host) as tls:
+                tls.sendall(f"GET /derp HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: DERP\r\n\r\n".encode("ascii"))
+                with tls.makefile("rb") as stream:
+                    first = stream.readline(512).split()
+                    if len(first) < 2 or first[1] != b"101":
+                        return False
+                    for _ in range(25):
+                        header = stream.readline(2048)
+                        if not header:
+                            return False
+                        if header == b"\r\n":
+                            frame = stream.read(5)
+                            return len(frame) == 5 and frame[0] == 1
+        return False
+    except OSError:
+        return False
+
+
+def resolve_relay(requested):
+    name = requested.strip().lower().rstrip(".")
+    if name in {"fra", FRA_HOST}:
+        return FRA_HOST
+    if name == "auto":
+        # The default is the Tailcat European relay. Try the official catalog
+        # only if this node cannot establish a valid DERP connection to it.
+        if relay_available(FRA_HOST):
+            return FRA_HOST
+        one_per_region = {}
+        for region, host in relay_candidates():
+            if host != FRA_HOST:
+                one_per_region.setdefault(region, host)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as workers:
+            hosts = list(one_per_region.values())
+            for host, usable in zip(hosts, workers.map(relay_available, hosts)):
+                if usable:
+                    return host
+        raise PairError("Европейский DERP недоступен с этой ноды. Проверьте исходящий HTTPS.")
+    if name not in EUROPE and not allowed_relay(name):
+        raise PairError("Укажите европейский регион или официальный адрес DERP.")
+    for region, host in relay_candidates():
+        if name in (region, host):
+            return host
+    raise PairError("DERP не найден в официальной карте европейских серверов.")
+
 
 
 def public_ipv4(value):
@@ -249,23 +294,29 @@ def service(name, body):
 
 
 def configure(country, label, relay, host):
+    relay = relay.strip().lower().rstrip(".")
     if not re.fullmatch(r"[A-Z]{2}", country):
         raise PairError("invalid country code")
     if not label.strip() or len(label.encode()) > 120 or not label.isprintable():
         raise PairError("invalid node name")
-    identity = {"country": country, "label": label, "relay": resolve_relay(relay)}
+    identity = {"country": country, "label": label}
     public_host = resolve_management_host(host)
     if public_host is not None:
         identity["host"] = public_host
     with state_lock():
-        if NODE.exists():
-            existing = load_json(NODE)
-            if {key: value for key, value in existing.items() if key != "vless_id"} != identity:
-                raise PairError("a different node configuration is already installed")
-            identity = existing
+        existing = load_json(NODE) if NODE.exists() else None
+        identity["relay"] = existing["relay"] if existing and relay == "auto" else resolve_relay(relay)
+        if existing:
+            if {key: value for key, value in existing.items() if key not in ("relay", "vless_id")} != {
+                key: value for key, value in identity.items() if key != "relay"
+            }:
+                raise PairError("На сервере уже установлена нода с другими параметрами.")
+            if existing["relay"] != identity["relay"] and (CLAIM.exists() or RESULT.exists()):
+                raise PairError("Нода уже приняла запрос подключения и использует закреплённый DERP.")
+            identity["vless_id"] = existing["vless_id"]
         else:
             identity["vless_id"] = str(uuid.uuid4())
-            save_json(NODE, identity)
+        save_json(NODE, identity)
         save_json(Path("/etc/ru-edge-failover/agent.json"), {"tailcat": TAILCAT, "egress_port": EGRESS_PORT})
         save_json(CONFIG / "xray.json", {
             "log": {"loglevel": "warning"},
@@ -324,7 +375,7 @@ def issue():
             raise PairError("node is already paired")
         node = load_json(NODE)
         record = load_json(BOOTSTRAP / "issue.json") if BOOTSTRAP.exists() else None
-        if not record or record["expires_at"] <= time.time():
+        if not record or record["expires_at"] <= time.time() or record.get("relay") != node["relay"]:
             if CLAIM.exists():
                 raise PairError("an expired pairing is already claimed; recover the original enrollment")
             with tempfile.TemporaryDirectory(prefix="bootstrap-", dir=STATE) as staging:
