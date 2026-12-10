@@ -1,0 +1,17 @@
+.serena/
+__pycache__/
+*.py[cod]
+*.db
+*.sqlite*
+*.dpapi
+*.aesgcm
+*.tar.gz
+*.zip
+*.key
+*.pem
+*.private.json
+.env
+.env.*
+*token
+*known_hosts
+*.log
