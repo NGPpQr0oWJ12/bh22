@@ -186,7 +186,7 @@ UNIT
             XUI_DB_TYPE=sqlite XUI_DB_FOLDER=$panel_db_dir XUI_BIN_FOLDER=$app_dir/panel/bin \
                 ./x-ui setting -port "$panel_port" -listenIP 127.0.0.1 >/dev/null
         )
-        python3 - "$main_config" "$panel_db_dir/x-ui.db" "$panel_port" "$sub_port" <<'PY'
+        python3 - "$main_config" "$panel_db_dir/x-ui.db" "$panel_port" "$sub_port" "$app_dir/web/subpage" <<'PY'
 import json
 import sqlite3
 import sys
@@ -194,7 +194,7 @@ from urllib.parse import urlsplit
 
 import bcrypt
 
-config_file, db_file, panel_port, sub_port = sys.argv[1:]
+config_file, db_file, panel_port, sub_port, sub_theme_dir = sys.argv[1:]
 with open(config_file) as handle:
     config = json.load(handle)
 
@@ -207,6 +207,7 @@ settings = {
     "subPort": sub_port,
     "subPath": "/sub/",
     "subURI": config["subscription_url"],
+    "subThemeDir": sub_theme_dir,
 }
 with sqlite3.connect(f"file:{db_file}?mode=rw", uri=True) as db:
     user = db.execute("SELECT id, username, password FROM users ORDER BY id LIMIT 1").fetchone()
@@ -364,7 +365,7 @@ main() {
     say 'Устанавливаем системные зависимости BH22.'
     apt-get update
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        ca-certificates curl git iproute2 openssh-client openssl python3 python3-bcrypt python3-pil python3-qrcode unzip
+        ca-certificates curl git iproute2 openssh-client openssl python3 python3-bcrypt python3-pil python3-qrcode unzip age tzdata
     read_settings
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nginx certbot
 

@@ -433,8 +433,8 @@ def main():
                 or not base.endswith("/") or len(base) > 512
                 or any(ord(char) <= 32 for char in base)):
             raise ValueError("invalid bot settings")
-        telegram = Telegram((credentials / "telegram-token").read_text(encoding="utf-8").strip(),
-                            json_object((credentials / "proxy-auth").read_bytes()))
+        token = (credentials / "telegram-token").read_text(encoding="utf-8").strip()
+        telegram = Telegram(token, json_object((credentials / "proxy-auth").read_bytes()))
         ports_file = credentials / "inbound-ports"
         ports = json.loads(ports_file.read_text(encoding="utf-8")) if ports_file.exists() else INBOUND_PORTS
         if not ports or any(type(port) is not int or not 1 <= port <= 65535 for port in ports):

@@ -34,6 +34,11 @@ NODES = ETC / "nodes.json"
 SELECTOR = "bh22-selector.service"
 PROXY = "bh22-telegram-proxy.service"
 BOT = "bh22-telegram-bot.service"
+BACKUP_TIMER = "bh22-backup.timer"
+BACKUP_SETTINGS = ETC / "daily-backup.json"
+BACKUP_ARCHIVES = STATE / "backups"
+RECOVERY_IDENTITY = Path("/root/bh22-recovery.agekey")
+AGE_RECIPIENT = re.compile(r"age1[a-z0-9]{58}")
 TAILCAT = str(CODE / "bin/tailcat")
 XRAY = str(CODE / "bin/xray")
 RELAY = re.compile(r"(?:[a-z0-9-]+\.(?:tailscale\.com|tailcat\.dev)|tc303a\.ipn\.dev)")
@@ -151,7 +156,7 @@ def init():
     write_unit(BOT, "BH22 private Telegram subscription bot", f"{python} {CODE}/telegram-bot/bot.py",
                "DynamicUser=yes\nStateDirectory=bh22-bot\nNoNewPrivileges=true\n" + credentials + "\n",
                "network-online.target bh22-panel.service bh22-telegram-proxy.service")
-    systemctl("daemon-reload")
+    install_backup_schedule()
 
 
 def decode_code(value):
@@ -208,7 +213,7 @@ def node_key(node):
                       "genkey", "--client", "--force", "--key", "client"])
         found = re.search(rb"nodekey:[a-f0-9]{64}", result.stdout)
         if not found or not key.is_file():
-            raise Failure("Не удалось создать ключ Tailcat для Offer.")
+            raise Failure("Не удалось создать ключ Tailcat для главного сервера.")
         save(public, found[0])
     return key, public.read_text(encoding="ascii").strip()
 
@@ -451,36 +456,203 @@ def configure_bot(items, config):
     systemctl("restart", BOT)
 
 
+def backup_settings():
+    current = config()
+    settings = read_json(BACKUP_SETTINGS, {})
+    recipient = settings.get("recipient")
+    if not recipient:
+        entered = ""
+        if sys.stdin.isatty():
+            entered = input("Публичный ключ age для бэкапов [Enter — создать ключ восстановления]: ").strip()
+        if entered:
+            recipient = entered
+        else:
+            if not RECOVERY_IDENTITY.exists():
+                run(["/usr/bin/age-keygen", "-o", str(RECOVERY_IDENTITY)])
+            recipient = run(["/usr/bin/age-keygen", "-y", str(RECOVERY_IDENTITY)]).stdout.decode("ascii").strip()
+            print(f"Ключ восстановления: {RECOVERY_IDENTITY}. Скопируйте его через SSH и храните отдельно.")
+    if not AGE_RECIPIENT.fullmatch(recipient):
+        raise Failure("Нужен публичный ключ age, начинающийся с age1.")
+    return {
+        **settings, "recipient": recipient, "db_path": str(STATE / "panel/x-ui.db"),
+        "archive_dir": str(BACKUP_ARCHIVES), "chat_id": current["admin_id"],
+        "telegram_token_path": str(ETC / "telegram-token"),
+        "proxy_auth_path": str(ETC / "proxy-auth"), "proxy_port": 29631,
+        "subscription_base": current["subscription_url"], "panel_config_path": str(ETC / "main.json"),
+        "bot_db_path": "/var/lib/bh22-bot/bot.sqlite3",
+    }
+
+
+def install_backup_schedule():
+    BACKUP_ARCHIVES.mkdir(mode=0o700, parents=True, exist_ok=True)
+    save_json(BACKUP_SETTINGS, backup_settings())
+    save(UNITS / "bh22-backup.service", f"""[Unit]
+Description=Encrypted BH22 database backup to Telegram
+Wants=network-online.target
+After=network-online.target bh22-panel.service bh22-telegram-proxy.service
+ConditionPathExists={ETC}/proxy-auth
+
+[Service]
+Type=oneshot
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+TimeoutStartSec=5min
+ExecStart=/usr/bin/python3 {CODE}/lib/daily_backup.py --config {BACKUP_SETTINGS} send
+Restart=on-failure
+RestartSec=5min
+""", 0o644)
+    save(UNITS / BACKUP_TIMER, """[Unit]
+Description=BH22 daily backup at 01:00 Moscow time
+
+[Timer]
+OnCalendar=*-*-* 01:00:00 Europe/Moscow
+AccuracySec=1s
+Persistent=true
+Unit=bh22-backup.service
+
+[Install]
+WantedBy=timers.target
+""", 0o644)
+    systemctl("daemon-reload")
+    systemctl("enable", "--now", BACKUP_TIMER)
+
+
 def backup():
-    directory = STATE / "backups"
-    directory.mkdir(mode=0o700, exist_ok=True)
-    db = STATE / "panel/x-ui.db"
-    if not db.is_file():
-        raise Failure("База 3X-UI ещё не создана.")
-    name = f"bh22-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}-{secrets.token_hex(2)}"
-    output = directory / (name + ".tar.gz")
-    scopes = (db, Path("/var/lib/bh22-bot/bot.sqlite3"))
-    snapshots = {}
-    try:
-        for number, source in enumerate(scopes):
-            if source.is_file():
-                copy = directory / f"{name}-{number}.sqlite3"
-                snapshots[source] = copy
-                with sqlite3.connect("file:" + str(source) + "?mode=ro", uri=True) as original, sqlite3.connect(copy) as snapshot:
-                    original.backup(snapshot)
-                    if snapshot.execute("PRAGMA quick_check").fetchone()[0] != "ok":
-                        raise Failure("Не удалось проверить резервную копию SQLite.")
-        with tarfile.open(output, "w:gz") as archive:
+    if not BACKUP_SETTINGS.exists():
+        raise Failure("Сначала подготовьте сервер командой bh22 init.")
+    result = run(["/usr/bin/python3", str(CODE / "lib/daily_backup.py"), "--config", str(BACKUP_SETTINGS), "create"],
+                 timeout=180, required=False)
+    if result.returncode:
+        raise Failure("Не удалось создать зашифрованную копию. Проверьте панель и параметры backup.")
+    path = result.stdout.decode("utf-8", errors="replace").strip().splitlines()
+    if path:
+        print(f"Зашифрованный ZIP: {path[-1]}")
+
+
+def backup_status():
+    print(f"Ежедневная копия в Telegram, 01:00 МСК: {'включена' if active(BACKUP_TIMER) else 'требует внимания'}.")
+    last = sorted(BACKUP_ARCHIVES.glob("*.zip"))
+    if last:
+        print(f"Последний локальный архив: {last[-1]}")
+    if RECOVERY_IDENTITY.is_file():
+        print(f"Ключ восстановления: {RECOVERY_IDENTITY}. Храните отдельную копию вне этого сервера.")
+
+
+def backup_before_node_change():
+    import tempfile
+    from daily_backup import open_database, snapshot
+
+    BACKUP_ARCHIVES.mkdir(mode=0o700, parents=True, exist_ok=True)
+    name = f"bh22-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}-{secrets.token_hex(2)}.tar.gz"
+    with tempfile.TemporaryDirectory(prefix=".rollback-", dir=BACKUP_ARCHIVES) as scratch:
+        staged = Path(scratch) / name
+        with tarfile.open(staged, "w:gz") as archive:
             for folder in (ETC, STATE / "failover"):
                 if folder.exists():
                     archive.add(folder, arcname=str(folder).lstrip("/"),
-                                filter=lambda x: None if x.name.endswith((".pending", ".new", ".log")) else x)
-            for source, copy in snapshots.items():
-                archive.add(copy, arcname=str(source).lstrip("/"))
-    finally:
-        for copy in snapshots.values():
-            copy.unlink(missing_ok=True)
-    print(f"Резервная копия на главном сервере: {output}")
+                                filter=lambda entry: None if entry.name.endswith((".pending", ".new", ".log")) else entry)
+            for source in (STATE / "panel/x-ui.db", Path("/var/lib/bh22-bot/bot.sqlite3")):
+                if source.is_file():
+                    copy = Path(scratch) / source.name
+                    with contextlib.closing(open_database(source)) as original:
+                        snapshot(original, copy)
+                    archive.add(copy, arcname=str(source).lstrip("/"))
+        staged.chmod(0o600)
+        staged.replace(BACKUP_ARCHIVES / name)
+
+
+def apply_restore_nginx(plan):
+    allowed = {
+        Path("/etc/bh22/nginx-routes/00-restore-legacy.conf"),
+        Path("/etc/nginx/conf.d/bh22-restore-legacy.conf"),
+    }
+    saved = {}
+    try:
+        for name, text in plan.get("nginx_files", {}).items():
+            path = Path(name)
+            if path not in allowed or not isinstance(text, str) or path.is_symlink():
+                raise Failure("Небезопасный путь конфигурации при восстановлении.")
+            saved[path] = path.read_bytes() if path.exists() else None
+            save(path, text, 0o644)
+        if saved:
+            run(["/usr/sbin/nginx", "-t"])
+            systemctl("reload", "nginx")
+    except BaseException:
+        for path, previous in saved.items():
+            if previous is None:
+                path.unlink(missing_ok=True)
+            else:
+                save(path, previous, 0o644)
+        if saved:
+            systemctl("reload", "nginx", required=False)
+        raise
+
+
+def restore_panel_subscription_base(base):
+    panel_db = (STATE / "panel/x-ui.db").as_uri() + "?mode=rw"
+    with contextlib.closing(sqlite3.connect(panel_db, uri=True, timeout=10)) as db, db:
+        updated = db.execute("UPDATE settings SET value = ? WHERE key = 'subURI'", (base,))
+        if not updated.rowcount:
+            db.execute("INSERT INTO settings (key, value) VALUES ('subURI', ?)", (base,))
+
+
+def restore_backup(archive=None, identity=None):
+    from restore_backup import RestoreError, restore
+
+    archive = Path(archive or input("Путь к зашифрованному ZIP-архиву: ").strip()).expanduser()
+    default = str(RECOVERY_IDENTITY) if RECOVERY_IDENTITY.is_file() else ""
+    identity = Path(identity or input(f"Путь к ключу age [{default or 'укажите файл'}]: ").strip() or default).expanduser()
+    try:
+        with configuration_lock():
+            current = config()
+            inventory = nodes()
+            plan = restore(archive, identity, current, inventory, apply=False)
+            print(f"В архиве клиентов: {plan['clients']}. Будет добавлено: {plan['clients_to_import']}.")
+            if input("Введите ВОССТАНОВИТЬ для применения: ").strip() != "ВОССТАНОВИТЬ":
+                print("Восстановление отменено.")
+                return
+            backup()
+            was_running = active(BOT)
+            if was_running:
+                systemctl("stop", BOT)
+            try:
+                outcome = restore(archive, identity, current, inventory, apply=True,
+                                  preflight=apply_restore_nginx, verify_public=True)
+                current["subscription_url"] = outcome["subscription_base"]
+                restore_panel_subscription_base(current["subscription_url"])
+                save_json(ETC / "main.json", current)
+                install_backup_schedule()
+                configure_bot(inventory, current)
+            except BaseException:
+                if was_running:
+                    systemctl("start", BOT, required=False)
+                raise
+    except sqlite3.Error:
+        raise Failure("Не удалось сохранить исходный адрес подписки в 3X-UI. Повторите восстановление.") from None
+    except RestoreError as error:
+        raise Failure(str(error)) from None
+    print(f"Восстановлено клиентов: {outcome['clients']}. Исходный адрес подписки сохранён.")
+    if outcome["subscription_http_verified"]:
+        print("Проверены исходный и новый HTTPS-маршруты подписки.")
+
+
+def backup_menu():
+    while True:
+        print("\nBH22 · Резервное копирование\n"
+              "  1  Состояние ежедневной копии\n"
+              "  2  Создать защищённый ZIP\n"
+              "  3  Восстановить из ZIP\n"
+              "  0  Назад")
+        choice = input("> ").strip()
+        if choice in ("0", "q"):
+            return
+        commands = {"1": backup_status, "2": backup, "3": restore_backup}
+        if choice in commands:
+            try:
+                commands[choice]()
+            except Failure as error:
+                print(error, file=sys.stderr)
 
 
 @contextlib.contextmanager
@@ -504,7 +676,7 @@ def publish(node, items):
     sync_jump_targets(items)
     wait_pool(node)
     cfg = config()
-    backup()
+    backup_before_node_change()
     panel = Panel(cfg)
     panel.login()
     inbound = panel.inbound(node, cfg["domain"])
@@ -619,9 +791,9 @@ def menu():
         title = "\033[1;36mBH22 · Управление сетью\033[0m" if sys.stdout.isatty() else "BH22 · Управление сетью"
         print(f"\n{title}\n"
               "  1  Состояние выходов и HTTPS\n  2  Добавить ноду\n  3  Продолжить подключение\n"
-              "  4  Сменить токен Telegram-бота\n  5  Сделать резервную копию\n  0  Выход")
+              "  4  Сменить токен Telegram-бота\n  5  Резервное копирование\n  0  Выход")
         choice = input("> ").strip()
-        operations = {"1": status, "2": add_node, "3": resume, "4": bot_token, "5": backup}
+        operations = {"1": status, "2": add_node, "3": resume, "4": bot_token, "5": backup_menu}
         if choice in ("0", "q"):
             return
         if choice in operations:
@@ -634,8 +806,9 @@ def menu():
 def main():
     parser = argparse.ArgumentParser(prog="bh22", description="Управление выходами и подписками BH22")
     parser.add_argument("command", nargs="?", default="menu",
-                        choices=["menu", "init", "status", "add-node", "resume", "bot-token", "backup", "run-primary"])
+                        choices=["menu", "init", "status", "add-node", "resume", "bot-token", "backup", "backups", "restore", "run-primary"])
     parser.add_argument("node", nargs="?")
+    parser.add_argument("identity", nargs="?")
     args = parser.parse_args()
     try:
         if os.geteuid():
@@ -643,9 +816,11 @@ def main():
         os.umask(0o077)
         if args.command == "run-primary":
             primary_exec(args.node)
+        elif args.command == "restore":
+            restore_backup(args.node, args.identity)
         else:
             jobs = {"init": init, "menu": menu, "status": status, "add-node": add_node, "resume": resume,
-                    "bot-token": bot_token, "backup": backup}
+                    "bot-token": bot_token, "backup": backup, "backups": backup_menu}
             jobs[args.command]()
         return 0
     except (Failure, PanelError) as error:
